@@ -2060,14 +2060,32 @@ impl<L: Log + 'static> DurableWrites<L> {
             }
         }
         if let Some(e) = &self.engine {
+            let eng = |e: adb_engine::EngineError| AdbError::Internal(format!("archive: engine: {e}"));
+            // Journal rows queued but not folded into the journal table are only in its
+            // MemWAL, which the archive leaves out: fold them first. Then a snapshot of
+            // every space, so the checkpoint needs (almost) nothing from the log. Without
+            // this a space whose journal was never folded held the floor at 0 and the
+            // system partition never wrote a checkpoint (ADB#3).
+            let journals = e.lock().await.journals();
+            let (_, before) = e.lock().await.archive_points();
+            for j in journals {
+                let Some(pt) = before.iter().find(|p| p.space == j.space) else { continue };
+                if pt.queued > adb_store::table_meta_offset(&pt.journal).await.map_err(err)? {
+                    j.run().await.map_err(eng)?;
+                }
+            }
+            e.lock().await.snapshot_due(true).await.map_err(eng)?;
             let (dir, points) = e.lock().await.archive_points();
             let mut engine_floor = u64::MAX;
             let mut last = Vec::new();
             for pt in points {
                 let journal = adb_store::table_meta_offset(&pt.journal).await.map_err(err)?;
-                // A space whose snapshot and journal hold all its changes needs nothing.
-                if pt.snapshot_offset < pt.last_offset || journal < pt.last_offset {
-                    engine_floor = engine_floor.min(pt.snapshot_offset.min(journal));
+                // What a restore of this space lacks: changes above its snapshot, and
+                // journal rows above what its journal table holds — only when some were
+                // queued (a journal with none pending holds nothing back).
+                let needs = if pt.queued > journal { pt.snapshot_offset.min(journal) } else { pt.snapshot_offset };
+                if needs < pt.last_offset {
+                    engine_floor = engine_floor.min(needs);
                 }
                 last.extend(pt.snapshot);
             }

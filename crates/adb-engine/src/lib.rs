@@ -138,6 +138,7 @@ pub fn subscribe_on(subs: &Subs, space: &str, topic: &str) -> UnboundedReceiver<
 
 /// One space, as archiving sees it ([`EngineHost::archive_points`]).
 pub struct ArchivePoint {
+    pub space: String,
     /// `{space}/snapshot.json` and its contents, if there is one.
     pub snapshot: Option<(String, Vec<u8>)>,
     pub snapshot_offset: u64,
@@ -145,6 +146,10 @@ pub struct ArchivePoint {
     pub last_offset: u64,
     /// The journal's table directory.
     pub journal: PathBuf,
+    /// The newest log offset whose journal rows were queued for the journal table
+    /// (0: none). Rows up to it the table hasn't folded yet are only in its MemWAL,
+    /// which the archive leaves out.
+    pub queued: u64,
 }
 
 pub struct EngineHost {
@@ -293,10 +298,12 @@ impl EngineHost {
             .map(|name| {
                 let dir = self.dir.join(name);
                 ArchivePoint {
+                    space: name.clone(),
                     snapshot: std::fs::read(dir.join("snapshot.json")).ok().map(|b| (format!("{name}/snapshot.json"), b)),
                     snapshot_offset: self.spaces[name].snapshot_offset,
                     last_offset: self.spaces[name].last_offset,
                     journal: dir.join("journal").join(format!("p{}", JOURNAL_PARTITION.0)).join("memory.lance"),
+                    queued: self.spaces[name].queued,
                 }
             })
             .collect();
