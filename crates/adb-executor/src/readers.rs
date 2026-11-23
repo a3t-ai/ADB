@@ -75,6 +75,9 @@ struct Open {
 /// One partition's reader on a node that doesn't own it.
 pub struct Reader {
     partition: Partition,
+    /// A memory partition's (the table only) or the system partition's (platform
+    /// tables and FlowR's engine store too: the warm copy its takeover starts from).
+    role: PartitionRole,
     /// Its directory (`g{gen}` under it is the open one).
     base: PathBuf,
     /// `None` once retired (handed to a takeover).
@@ -102,9 +105,9 @@ impl Drop for Reader {
 
 /// Build a reader's directory and open it: from object storage when there is any, then
 /// the owner's tail.
-async fn build(base: &std::path::Path, gen: u64, partition: Partition, cold: Option<&str>) -> Result<(Open, crate::Replica), String> {
+async fn build(base: &std::path::Path, gen: u64, role: PartitionRole, cold: Option<&str>) -> Result<(Open, crate::Replica), String> {
     let dir = &base.join(format!("g{gen}"));
-    let role = PartitionRole::memory(partition);
+    let partition = role.id.0;
     let mut floor = 0;
     if !dir.join(format!("p{partition}")).exists() {
         std::fs::create_dir_all(dir).map_err(|e| format!("reader dir {}: {e}", dir.display()))?;
@@ -127,12 +130,13 @@ impl Reader {
     /// Build the reader of `partition` under `base` (anything there from an earlier run
     /// is dropped: a reader is a cache of object storage and the owner), following
     /// `source`.
-    pub async fn open(base: PathBuf, partition: Partition, cold: Option<String>, source: Arc<dyn ReaderSource>) -> Result<Arc<Self>, String> {
+    pub async fn open(base: PathBuf, role: PartitionRole, cold: Option<String>, source: Arc<dyn ReaderSource>) -> Result<Arc<Self>, String> {
         let _ = std::fs::remove_dir_all(&base);
-        let (open, replica) = build(&base, 0, partition, cold.as_deref()).await?;
+        let (open, replica) = build(&base, 0, role, cold.as_deref()).await?;
         let dir = base.clone();
         let r = Arc::new(Self {
-            partition,
+            partition: role.id.0,
+            role,
             base,
             open: tokio::sync::RwLock::new(Some(open)),
             source,
@@ -328,7 +332,7 @@ async fn follow(me: std::sync::Weak<Reader>, dir: PathBuf, cold: Option<String>,
 async fn rebuild_reader(r: &Arc<Reader>, base: &std::path::Path, cold: &str) -> Result<crate::Replica, String> {
     let gen = r.open.read().await.as_ref().ok_or(RETIRED)?.gen + 1;
     let _ = std::fs::remove_dir_all(base.join(format!("g{gen}")));
-    let (open, replica) = build(base, gen, r.partition, Some(cold)).await?;
+    let (open, replica) = build(base, gen, r.role, Some(cold)).await?;
     let old = {
         let mut slot = r.open.write().await;
         // Retired meanwhile (a takeover has the directory): the new build isn't used.

@@ -448,8 +448,9 @@ impl PartitionedEngine {
                             n.opening.lock().unwrap().remove(&p);
                         });
                     }
-                    // The replica's reader, built ahead of the first read.
-                    if Some(a.owner) != me && a.replica == me && *p != node.sys() {
+                    // The replica's reader, built ahead of the first read; the system
+                    // partition's too: it is the warm copy a takeover starts from.
+                    if Some(a.owner) != me && a.replica == me {
                         let _ = node.reader(*p).await;
                     }
                 }
@@ -611,6 +612,11 @@ impl PartitionedEngine {
     /// The reader to answer a read of `p` here: the replica's always, another node's
     /// once `p` is hot here; `None` sends the read on.
     async fn reader_for_read(&self, p: Partition) -> Option<Arc<crate::readers::Reader>> {
+        // The system partition's reader is only its takeover's warm copy: its reads
+        // (platform tables, the engine store) stay with the owner.
+        if p == self.sys() {
+            return None;
+        }
         if self.is_replica(p) || self.ready_reader(p).is_some() {
             self.hot(p);
             return self.reader(p).await;
@@ -757,7 +763,8 @@ impl PartitionedEngine {
     /// it is ready this answers `None`, and the read goes to the owner — a read never
     /// waits for a reader to be built.
     pub async fn reader(&self, p: Partition) -> Option<Arc<crate::readers::Reader>> {
-        if self.cluster.is_none() || !readers_on() || p == self.sys() {
+        // The system partition's reader lives only on its replica (no reads use it).
+        if self.cluster.is_none() || !readers_on() || (p == self.sys() && !self.is_replica(p)) {
             return None;
         }
         let cold = crate::engine::object_storage()?;
@@ -781,7 +788,8 @@ impl PartitionedEngine {
             let _permit = permits.acquire_owned().await;
             let source = Arc::new(PartSource { partition: p, node: Arc::downgrade(&me) });
             let t0 = std::time::Instant::now();
-            let built = Box::pin(crate::readers::Reader::open(me.dir.join("parts").join(format!("reader-p{p}")), p, Some(cold), source)).await;
+            let role = if p == me.sys() { PartitionRole::system(p) } else { PartitionRole::memory(p) };
+            let built = Box::pin(crate::readers::Reader::open(me.dir.join("parts").join(format!("reader-p{p}")), role, Some(cold), source)).await;
             let mut readers = me.readers.lock().unwrap();
             match built {
                 Ok(r) if !me.owns(p) => {
