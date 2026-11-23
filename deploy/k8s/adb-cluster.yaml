@@ -51,7 +51,9 @@ spec:
       labels: { app: adb }
     spec:
       imagePullSecrets: [{ name: registry-credentials }]
-      terminationGracePeriodSeconds: 15
+      # A stopping pod first hands its partitions to their replicas (ADB_DRAIN_SECS,
+      # default 90): a roll doesn't take A3T down.
+      terminationGracePeriodSeconds: 120
       containers:
         - name: adb
           image: ghcr.io/srirammails/adb:CHANGE-ME

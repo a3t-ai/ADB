@@ -188,6 +188,14 @@ type PartSlot = Arc<tokio::sync::OnceCell<Arc<LocalEngine>>>;
 
 /// `ADB_FORWARD_WAIT_MS`: how long a statement waits for an unreachable owner's
 /// partition to move to another node (default 10000: a lease plus a takeover).
+/// An answer meaning the call was not taken because the partition changed hands under
+/// it: the old owner's engine is retired (`moved`), or its replica — the new owner —
+/// refused the write at the old epoch (`fenced`: never acknowledged, so not written).
+/// Asked again through the map, it reaches the new owner.
+fn moved_away(e: &str) -> bool {
+    e.contains("moved: partition") || e.contains("fenced: partition")
+}
+
 fn forward_wait() -> Duration {
     Duration::from_millis(std::env::var("ADB_FORWARD_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000))
 }
@@ -574,6 +582,25 @@ impl PartitionedEngine {
     /// How many of them started from this node's reader of the partition (tests, metrics).
     pub fn takeovers_from_reader(&self) -> u64 {
         self.from_reader.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The partitions this node holds a warm copy of (a ready reader), for the control
+    /// plane to move a partition here only once it can start from it; `None` when this
+    /// node keeps no readers (one node, no object storage, readers off).
+    pub fn warm_partitions(&self) -> Option<Vec<Partition>> {
+        if self.cluster.is_none() || !readers_on() || crate::engine::object_storage().is_none() {
+            return None;
+        }
+        let readers = self.readers.lock().unwrap();
+        Some(readers.iter().filter(|(_, s)| matches!(s, ReaderSlot::Ready(_))).map(|(p, _)| *p).collect())
+    }
+
+    /// Whether this node owns or replicates any partition (a draining node exits once
+    /// it does neither).
+    pub fn holds_any(&self) -> bool {
+        let Some(c) = &self.cluster else { return true };
+        let me = c.placement.me();
+        self.map().assignments.values().any(|a| a.owner == me || a.replica == Some(me))
     }
 
     /// Whether this node has a reader of `p` ready (tests, metrics).
@@ -1143,8 +1170,10 @@ impl PartitionedEngine {
     }
 
     /// A statement on one namespace, on its partition: here, or forwarded whole to the
-    /// owner (one hop; a `not_owner` answer means the map here was stale: retried once,
-    /// at the owner it names or the map now names).
+    /// owner (one hop; a `not_owner` answer means a map was stale: retried at the owner
+    /// it names, then through the map here until the maps agree or `ADB_FORWARD_WAIT_MS`
+    /// passes; `moved`/`fenced` — the partition changed hands under the call, which
+    /// wasn't taken — likewise).
     async fn on_owner(self: &Arc<Self>, ns: &str, aql: &str, variables: Option<&HashMap<String, Value>>, reach: &Reach) -> Result<Value, String> {
         let p = self.partition_of(ns);
         // A read of a partition another node owns: answered here, by its reader (step 6).
@@ -1180,9 +1209,23 @@ impl PartitionedEngine {
         // the failover instead of failing.
         let deadline = std::time::Instant::now() + forward_wait();
         loop {
-            let addr = match self.handle(p).await? {
-                Handle::Local(e) => return Box::pin(e.query(aql, variables)).await,
-                Handle::Remote(r) => match (&last, attempt) {
+            let addr = match self.handle(p).await {
+                // The partition moved away under this node's own engine (a drain, a
+                // rebalance): the call wasn't taken; asked again through the map.
+                Err(e) if moved_away(&e) && std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+                Ok(Handle::Local(e)) => match Box::pin(e.query(aql, variables)).await {
+                    Err(e) if moved_away(&e) && std::time::Instant::now() < deadline => {
+                        tracing::debug!(partition = p, error = %e, "the partition moved away during the call; asking its new owner");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    other => return other,
+                },
+                Ok(Handle::Remote(r)) => match (&last, attempt) {
                     (Some(e), 1) => owner_in(e).filter(|a| *a != r.addr).unwrap_or_else(|| r.addr.clone()),
                     _ => r.addr.clone(),
                 },
@@ -1201,6 +1244,20 @@ impl PartitionedEngine {
                     last = None;
                     attempt = 0;
                     tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                // Two nodes' maps disagree for up to a heartbeat after a move (each
+                // names the other): asked again through the map once it has caught up.
+                Err(e) if e.starts_with("not_owner:") && std::time::Instant::now() < deadline => {
+                    tracing::debug!(partition = p, error = %e, "the maps disagree on the owner; asking again");
+                    last = None;
+                    attempt = 0;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) if moved_away(&e) && std::time::Instant::now() < deadline => {
+                    tracing::debug!(partition = p, error = %e, "the owner gave the partition up during the call; asking its new owner");
+                    last = None;
+                    attempt = 0;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(e) if e.starts_with("not_owner:") => return Err(e),
                 other => return other,

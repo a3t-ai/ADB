@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use crate::map::NodeId;
+use crate::map::{NodeId, Partition};
 
 /// `ADB_LEASE_MS`: how long a node stays live after its last heartbeat.
 pub fn lease() -> Duration {
@@ -21,10 +21,15 @@ pub fn heartbeat() -> Duration {
     Duration::from_millis(std::env::var("ADB_HEARTBEAT_MS").ok().and_then(|v| v.parse().ok()).filter(|&v: &u64| v > 0).unwrap_or(500))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Seen {
     at: Instant,
     load: f64,
+    /// Shutting down: its partitions go to their replicas while it still serves.
+    draining: bool,
+    /// The partitions it holds a warm copy of (a ready reader); `None`: it keeps none
+    /// (no readers), so a move to it isn't held back for one.
+    warm: Option<BTreeSet<Partition>>,
 }
 
 /// The leader's view of who is live.
@@ -52,7 +57,22 @@ impl Leases {
     }
 
     fn heard_at(&mut self, node: NodeId, load: f64, at: Instant) {
-        self.seen.insert(node, Seen { at, load });
+        self.seen.insert(node, Seen { at, load, draining: false, warm: None });
+    }
+
+    /// A heartbeat with the node's state: draining, and its warm copies.
+    pub fn heard_report(&mut self, node: NodeId, load: f64, draining: bool, warm: Option<BTreeSet<Partition>>) {
+        self.seen.insert(node, Seen { at: Instant::now(), load, draining, warm });
+    }
+
+    /// The nodes that said they are shutting down.
+    pub fn draining(&self) -> BTreeSet<NodeId> {
+        self.seen.iter().filter(|(_, s)| s.draining).map(|(n, _)| *n).collect()
+    }
+
+    /// Per node that reports them, the partitions it holds a warm copy of.
+    pub fn warm(&self) -> BTreeMap<NodeId, BTreeSet<Partition>> {
+        self.seen.iter().filter_map(|(n, s)| s.warm.clone().map(|w| (*n, w))).collect()
     }
 
     /// The members live now.

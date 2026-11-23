@@ -19,6 +19,7 @@
 //! plain: its partitions move after its lease lapses (a planned hand-over is open).
 
 use std::collections::BTreeMap;
+use std::future::IntoFuture;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -210,12 +211,55 @@ pub async fn run(dir: &Path, config: ClusterConfig, host: IpAddr, port: u16, fli
             p => adb_server::serve_flight(SocketAddr::new(host, p), engine).await,
         }
     };
+    // Its warm copies, for the control plane to move partitions here only once ready.
+    {
+        let (c, n) = (client.clone(), Arc::downgrade(&node));
+        tokio::spawn(async move {
+            loop {
+                let Some(n) = n.upgrade() else { return };
+                c.set_warm(n.warm_partitions());
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
     tracing::info!(node = config.id, advertise = %config.advertise, "ADB cluster node serving");
+    let mut http = std::pin::pin!(http.into_future());
+    let mut flight = std::pin::pin!(flight);
     tokio::select! {
-        r = http => r?,
-        r = flight => r?,
-        s = shutdown => tracing::info!(signal = s, "ADB cluster node shutting down"),
-        _ = adb_executor::restart_requested() => tracing::info!("ADB stopping to apply its new settings"),
+        r = &mut http => return Ok(r?),
+        r = &mut flight => return Ok(r?),
+        s = shutdown => tracing::info!(signal = s, "ADB cluster node shutting down: draining"),
+        _ = adb_executor::restart_requested() => tracing::info!("ADB stopping to apply its new settings: draining"),
+    }
+    // Hand every partition to its replica while still serving (the calls in flight and
+    // those forwarded meanwhile finish), then stop: a roll doesn't take A3T down.
+    client.set_draining();
+    tokio::select! {
+        r = &mut http => r?,
+        r = &mut flight => r?,
+        _ = drain(&node) => {}
     }
     Ok(())
+}
+
+/// `ADB_DRAIN_SECS` (default 90): how long a stopping node waits for the control plane
+/// to move its partitions away before it stops anyway (its partitions then fail over).
+fn drain_limit() -> Duration {
+    Duration::from_secs(std::env::var("ADB_DRAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90))
+}
+
+/// Wait until this node owns and replicates nothing (or `ADB_DRAIN_SECS`), then a
+/// little longer for the calls routed here by the old map to finish.
+async fn drain(node: &Arc<PartitionedEngine>) {
+    let t0 = std::time::Instant::now();
+    while node.holds_any() {
+        if t0.elapsed() >= drain_limit() {
+            tracing::warn!(waited_s = t0.elapsed().as_secs(), "drain: partitions still here; stopping anyway (they fail over)");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tracing::info!(took_ms = t0.elapsed().as_millis() as u64, "drain: every partition handed over");
+    tokio::time::sleep(Duration::from_secs(2)).await;
 }

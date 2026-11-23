@@ -10,7 +10,7 @@
 //! HTTP, on each voter's control endpoint:
 //!
 //! ```text
-//! POST /control/heartbeat   {node, addr, flight, load} → {map}   (leader; else 421 {leader})
+//! POST /control/heartbeat   {node, addr, flight, load, draining, warm} → {map}   (leader; else 421 {leader})
 //! GET  /control/map         the map as applied on this voter
 //! POST /control/raft/*      the group's Raft RPCs
 //! ```
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::leases::{self, Leases};
-use crate::map::{plan, ControlCmd, NodeId, Partition, PartitionMap};
+use crate::map::{plan_draining, ControlCmd, NodeId, Partition, PartitionMap};
 use crate::raft::{self as craft, ControlRaft, LogStore, StateMachine};
 
 /// `ADB_PARTITIONS`: how many partitions the cluster has (fixed once the cluster
@@ -64,6 +64,19 @@ pub struct Heartbeat {
     pub flight: Option<String>,
     /// Its own load report (higher = busier).
     pub load: f64,
+    /// Shutting down: its partitions go to their replicas first ([`crate::map::plan_draining`]).
+    #[serde(default)]
+    pub draining: bool,
+    /// The partitions it holds a warm copy of; absent from a node keeping none.
+    #[serde(default)]
+    pub warm: Option<Vec<Partition>>,
+}
+
+/// What a node reports besides its load: set by the node, sent with every heartbeat.
+#[derive(Debug, Clone, Default)]
+pub struct NodeReport {
+    pub draining: bool,
+    pub warm: Option<Vec<Partition>>,
 }
 
 /// A voter that doesn't lead answers 421 with this.
@@ -221,10 +234,10 @@ impl ControlNode {
                 }
                 continue;
             }
-            let (live, reported) = {
+            let (live, reported, draining, warm) = {
                 let l = self.leases.lock().unwrap();
                 let Some(l) = l.as_ref() else { continue };
-                (l.live(map.members.keys().copied()), l.reported())
+                (l.live(map.members.keys().copied()), l.reported(), l.draining(), l.warm())
             };
             // The first placement waits for every voter of the control group (or
             // `ADB_START_GRACE_SECS`): placing on whoever was up first left a node empty
@@ -238,7 +251,7 @@ impl ControlNode {
                     continue;
                 }
             }
-            let mut changes = plan(&map, &live, &reported);
+            let mut changes = plan_draining(&map, &live, &draining, &reported, &warm);
             if !changes.is_empty() {
                 repaired = std::time::Instant::now();
             }
@@ -246,9 +259,9 @@ impl ControlNode {
             // member is live and nothing was repaired for `ADB_REBALANCE_SETTLE_SECS`:
             // moving partitions among the survivors of a failure, under its load, took a
             // second node down (Hetzner round 6).
-            let whole = map.members.keys().all(|m| live.contains(m));
+            let whole = map.members.keys().all(|m| live.contains(m) && !draining.contains(m));
             if changes.is_empty() && whole && repaired.elapsed() >= rebalance_settle() && rebalanced.elapsed() >= rebalance_every() {
-                if let Some(c) = crate::map::rebalance(&map, &live) {
+                if let Some(c) = crate::map::rebalance(&map, &live, &warm) {
                     rebalanced = std::time::Instant::now();
                     changes.push(c);
                 }
@@ -287,7 +300,7 @@ async fn heartbeat(State(node): State<Arc<ControlNode>>, Json(hb): Json<Heartbea
         let mut l = node.leases.lock().unwrap();
         match l.as_mut() {
             Some(l) if node.is_leader() => {
-                l.heard(hb.node, hb.load);
+                l.heard_report(hb.node, hb.load, hb.draining, hb.warm.as_ref().map(|w| w.iter().copied().collect()));
                 true
             }
             _ => false,
@@ -320,6 +333,8 @@ pub struct ControlClient {
     /// When the control leader last answered (a node that can't reach it for a lease
     /// may have lost its partitions).
     last_ok: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Sent with every heartbeat.
+    report: Arc<Mutex<NodeReport>>,
     /// The heartbeat task: stopped once the last clone is dropped.
     _task: Arc<AbortOnDrop>,
 }
@@ -339,6 +354,8 @@ impl ControlClient {
         let (tx, rx) = watch::channel(PartitionMap::default());
         let last_ok: Arc<Mutex<Option<std::time::Instant>>> = Default::default();
         let ok = Arc::clone(&last_ok);
+        let report: Arc<Mutex<NodeReport>> = Default::default();
+        let state = Arc::clone(&report);
         let task = tokio::spawn(async move {
             let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(500)).timeout(Duration::from_secs(2)).build().expect("HTTP client");
             let urls: Vec<String> = voters.values().cloned().collect();
@@ -348,7 +365,8 @@ impl ControlClient {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let hb = Heartbeat { node, addr: addr.clone(), flight: flight.clone(), load: load() };
+                let NodeReport { draining, warm } = state.lock().unwrap().clone();
+                let hb = Heartbeat { node, addr: addr.clone(), flight: flight.clone(), load: load(), draining, warm };
                 match crate::identity::tag(http.post(format!("{target}/control/heartbeat"))).json(&hb).send().await {
                     Ok(r) if r.status().is_success() => match r.json::<PartitionMap>().await {
                         Ok(map) => {
@@ -379,7 +397,7 @@ impl ControlClient {
                 }
             }
         });
-        Self { rx, last_ok, _task: Arc::new(AbortOnDrop(task)) }
+        Self { rx, last_ok, report, _task: Arc::new(AbortOnDrop(task)) }
     }
 
     /// The latest map heard.
@@ -390,6 +408,16 @@ impl ControlClient {
     /// Changes of the map.
     pub fn subscribe(&self) -> watch::Receiver<PartitionMap> {
         self.rx.clone()
+    }
+
+    /// Shutting down: the control plane moves this node's partitions to their replicas.
+    pub fn set_draining(&self) {
+        self.report.lock().unwrap().draining = true;
+    }
+
+    /// The partitions this node holds a warm copy of (`None`: it keeps none).
+    pub fn set_warm(&self, warm: Option<Vec<Partition>>) {
+        self.report.lock().unwrap().warm = warm;
     }
 
     /// Whether the control leader answered within the last lease.

@@ -295,6 +295,37 @@ pub fn plan(map: &PartitionMap, live: &BTreeSet<NodeId>, reported: &BTreeMap<Nod
     out
 }
 
+/// [`plan`] with nodes shutting down (`draining`, still live): a draining node counts
+/// as gone, so its replicas take its partitions over at the next epoch and its replica
+/// roles go elsewhere — while it still serves, so no call fails. An owner change waits
+/// while the new owner reports no warm copy of the partition yet (it is being built);
+/// the node's drain gives up after a while and an ordinary failover follows.
+pub fn plan_draining(
+    map: &PartitionMap,
+    live: &BTreeSet<NodeId>,
+    draining: &BTreeSet<NodeId>,
+    reported: &BTreeMap<NodeId, f64>,
+    warm: &BTreeMap<NodeId, BTreeSet<Partition>>,
+) -> Vec<Change> {
+    let serving: BTreeSet<NodeId> = live.difference(draining).copied().collect();
+    plan(map, &serving, reported)
+        .into_iter()
+        .filter_map(|mut c| {
+            let ControlCmd::Assign { partition: p, assignment: a } = &c.cmd else { return Some(c) };
+            let Some(cur) = map.assignments.get(p) else { return Some(c) };
+            if a.epoch > cur.epoch && draining.contains(&cur.owner) && live.contains(&cur.owner) {
+                if warm.get(&a.owner).is_some_and(|w| !w.contains(p)) {
+                    return None;
+                }
+                c.reason = "owner draining: its replica takes over";
+            } else if cur.replica.is_some_and(|r| draining.contains(&r) && live.contains(&r)) && a.epoch == cur.epoch {
+                c.reason = "replica draining: a new replica";
+            }
+            Some(c)
+        })
+        .collect()
+}
+
 /// One step toward an even spread once the map is whole (a node joined or came back
 /// with nothing): `None` when every live node owns and replicates within one partition
 /// of every other. The caller paces the steps (one at a time).
@@ -306,7 +337,11 @@ pub fn plan(map: &PartitionMap, live: &BTreeSet<NodeId>, reported: &BTreeMap<Nod
 ///   node owning fewest changes hands at the next epoch — the replica holds every
 ///   acknowledged record not yet on object storage, so nothing is lost, and the old
 ///   owner is fenced. Its writes wait while the new owner opens it.
-pub fn rebalance(map: &PartitionMap, live: &BTreeSet<NodeId>) -> Option<Change> {
+/// - **Only to a warm copy:** a node reporting its warm copies (`warm`) takes a
+///   partition over only once its copy of it is ready; until then nothing moves (a
+///   takeover without one rebuilds from object storage — over an hour for the system
+///   partition). A node not reporting them isn't held back.
+pub fn rebalance(map: &PartitionMap, live: &BTreeSet<NodeId>, warm: &BTreeMap<NodeId, BTreeSet<Partition>>) -> Option<Change> {
     let live: Vec<NodeId> = live.iter().copied().filter(|n| map.members.contains_key(n)).collect();
     if live.len() < 2 || map.assignments.values().any(|a| !live.contains(&a.owner) || a.replica.is_some_and(|r| !live.contains(&r)) || a.replica.is_none()) {
         return None;
@@ -336,11 +371,16 @@ pub fn rebalance(map: &PartitionMap, live: &BTreeSet<NodeId>) -> Option<Change> 
     }
     let ((omax, ok), (omin, oj)) = ends(&owned);
     if ok >= oj + 2 {
-        if let Some((p, a)) = map.assignments.iter().find(|(_, a)| a.owner == omax && a.replica == Some(omin)) {
+        let ready = |p: &Partition| warm.get(&omin).is_none_or(|w| w.contains(p));
+        if let Some((p, a)) = map.assignments.iter().find(|(p, a)| a.owner == omax && a.replica == Some(omin) && ready(p)) {
             return Some(Change {
                 cmd: ControlCmd::Assign { partition: *p, assignment: Assignment { owner: omin, replica: Some(omax), epoch: a.epoch + 1 } },
                 reason: "rebalance: a partition to its replica on the node owning fewest",
             });
+        }
+        // Replicated there, not warm yet: wait for it.
+        if map.assignments.values().any(|a| a.owner == omax && a.replica == Some(omin)) {
+            return None;
         }
         // None replicated there yet: give it one of the busiest owner's replicas first.
         if let Some((p, a)) = map.assignments.iter().find(|(_, a)| a.owner == omax && a.replica != Some(omin)) {
@@ -457,9 +497,9 @@ mod tests {
             let (o, r) = if p % 2 == 0 { (1, 3) } else { (3, 1) };
             m.apply(&ControlCmd::Assign { partition: p, assignment: Assignment { owner: o, replica: Some(r), epoch: 1 } }).unwrap();
         }
-        assert!(rebalance(&m, &live(&[1, 3])).is_none(), "even between the two");
+        assert!(rebalance(&m, &live(&[1, 3]), &BTreeMap::new()).is_none(), "even between the two");
         let mut steps = 0;
-        while let Some(c) = rebalance(&m, &live(&[1, 2, 3])) {
+        while let Some(c) = rebalance(&m, &live(&[1, 2, 3]), &BTreeMap::new()) {
             let before = m.assignments.clone();
             apply_all(&mut m, std::slice::from_ref(&c));
             let ControlCmd::Assign { partition, assignment } = &c.cmd else { panic!("{c:?}") };
@@ -491,5 +531,71 @@ mod tests {
         let c = plan(&m, &live(&[1, 2]), &BTreeMap::new());
         apply_all(&mut m, &c);
         assert!(m.assignments.values().all(|a| a.replica == Some(2) && a.epoch == 1));
+    }
+
+    #[test]
+    fn a_draining_owner_hands_its_partitions_to_warm_replicas() {
+        let mut m = map_with(&[1, 2, 3], 5);
+        let c = plan(&m, &live(&[1, 2, 3]), &BTreeMap::new());
+        apply_all(&mut m, &c);
+        let owned: Vec<Partition> = m.owned_by(1).map(|(p, _)| p).collect();
+        let replicated: Vec<Partition> = m.replicated_by(1).map(|(p, _)| p).collect();
+        let draining: BTreeSet<NodeId> = [1].into();
+        // Every replica reports its copies; one of node 1's partitions isn't warm yet.
+        let cold = owned[0];
+        let mut warm: BTreeMap<NodeId, BTreeSet<Partition>> = BTreeMap::new();
+        for (p, a) in &m.assignments {
+            if *p != cold {
+                warm.entry(a.replica.unwrap()).or_default().insert(*p);
+            }
+        }
+        for n in [1, 2, 3] {
+            warm.entry(n).or_default();
+        }
+        let c = plan_draining(&m, &live(&[1, 2, 3]), &draining, &BTreeMap::new(), &warm);
+        apply_all(&mut m, &c);
+        assert_eq!(m.owned_by(1).map(|(p, _)| p).collect::<Vec<_>>(), vec![cold], "every warm partition moved; the cold one waits");
+        assert_eq!(m.replicated_by(1).count(), 0, "node 1's replica roles moved: {replicated:?}");
+        assert!(c.iter().any(|c| c.reason == "owner draining: its replica takes over"));
+        // Its copy is ready: it moves too.
+        let new_owner = m.assignments[&cold].replica.unwrap();
+        warm.get_mut(&new_owner).unwrap().insert(cold);
+        let c = plan_draining(&m, &live(&[1, 2, 3]), &draining, &BTreeMap::new(), &warm);
+        apply_all(&mut m, &c);
+        assert_eq!(m.owned_by(1).count(), 0);
+        for a in m.assignments.values() {
+            assert!(a.owner != 1 && a.replica != Some(1) && a.replica.is_some() && a.replica != Some(a.owner), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_rebalance_moves_an_owner_only_to_a_warm_copy() {
+        let mut m = map_with(&[1, 2], 3);
+        let c = plan(&m, &live(&[1, 2]), &BTreeMap::new());
+        apply_all(&mut m, &c);
+        // Node 3 joins with nothing: replicas move first, then owners — only warm ones.
+        m.apply(&ControlCmd::Join { node: 3, addr: "http://n3".into(), flight: None }).unwrap();
+        let all = live(&[1, 2, 3]);
+        let mut warm: BTreeMap<NodeId, BTreeSet<Partition>> = [(1, BTreeSet::new()), (2, BTreeSet::new()), (3, BTreeSet::new())].into();
+        let mut moved_cold = false;
+        for _ in 0..20 {
+            let Some(c) = rebalance(&m, &all, &warm) else {
+                // Waiting for node 3's copies: they become ready.
+                let mine: BTreeSet<Partition> = m.replicated_by(3).map(|(p, _)| p).collect();
+                if mine.is_subset(&warm[&3]) {
+                    break;
+                }
+                warm.insert(3, mine);
+                continue;
+            };
+            if let ControlCmd::Assign { partition, assignment } = &c.cmd {
+                if assignment.owner == 3 && m.assignments[partition].owner != 3 && !warm[&3].contains(partition) {
+                    moved_cold = true;
+                }
+            }
+            m.apply(&c.cmd).unwrap();
+        }
+        assert!(!moved_cold, "no owner moved to node 3 before its copy was warm");
+        assert!(m.owned_by(3).count() >= 1, "node 3 took partitions once warm: {m:?}");
     }
 }
